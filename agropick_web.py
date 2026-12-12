@@ -16,15 +16,16 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, fields
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import serial
 import serial.tools.list_ports
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, request
 from google import genai
 from google.genai import types
 from picamera2 import Picamera2
@@ -50,6 +51,7 @@ class Config:
     cam_w: int = 640
     cam_h: int = 480
     jpeg_quality: int = 70
+    preview_fps: float = 20.0         # max web preview frame rate (lower = less Pi CPU)
     detect_interval: float = 3.0
     auto_pick_box_width_norm: int = 140
 
@@ -146,7 +148,8 @@ class State:
         self.unripe_count = 0
         self.picks_ok = 0
         self.picks_try = 0
-        self.logs: List[str] = []
+        self.logs: Deque[str] = deque(maxlen=120)
+        self.log_seq = 0
 
 
 S = State()
@@ -157,8 +160,10 @@ def log(msg: str, lvl: str = "INFO") -> None:
     print(entry, flush=True)
     with S.lock:
         S.logs.append(entry)
-        if len(S.logs) > 120:
-            S.logs.pop(0)
+        S.log_seq += 1
+
+
+SERIAL_POLL_TIMEOUT = 0.02  # fixed port read timeout; per-call deadlines are handled in _readline
 
 
 class SerialManager:
@@ -167,6 +172,7 @@ class SerialManager:
         self.connected = False
         self._lock = threading.Lock()
         self._next_command_id = 1
+        self._rx = bytearray()
 
     def _command_id(self) -> str:
         command_id = str(self._next_command_id)
@@ -174,17 +180,26 @@ class SerialManager:
         return command_id
 
     def _readline(self, timeout: float = 0.25) -> str:
+        # The port keeps one short timeout. Changing ser.timeout per read (as before)
+        # makes pyserial reconfigure the port (tcsetattr) twice for every line, and a
+        # timed-out readline() could hand back half a line. Buffer bytes until "\n" instead.
         if self.ser is None:
             return ""
-        original_timeout = self.ser.timeout
-        try:
-            self.ser.timeout = timeout
-            raw = self.ser.readline()
-        finally:
-            self.ser.timeout = original_timeout
-        return raw.decode("utf-8", errors="ignore").strip() if raw else ""
+        deadline = time.monotonic() + timeout
+        while True:
+            newline = self._rx.find(b"\n")
+            if newline >= 0:
+                raw = bytes(self._rx[:newline])
+                del self._rx[: newline + 1]
+                return raw.decode("utf-8", errors="ignore").strip()
+            if time.monotonic() >= deadline:
+                return ""
+            chunk = self.ser.read(self.ser.in_waiting or 1)
+            if chunk:
+                self._rx.extend(chunk)
 
     def _flush_input(self) -> None:
+        self._rx.clear()
         if self.ser is None:
             return
         try:
@@ -201,8 +216,8 @@ class SerialManager:
                 self._flush_input()
                 self.ser.write(f"GET|{command_id}|VERSION\n".encode())
                 self.ser.flush()
-                deadline = time.time() + 3.0
-                while time.time() < deadline:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
                     line = self._readline(0.2)
                     if not line:
                         continue
@@ -221,17 +236,16 @@ class SerialManager:
             log(f"[MOCK] -> {opcode}|{'|'.join(str(part) for part in parts)}", "INFO")
             return []
 
-        command_id = self._command_id()
-        frame = "|".join([opcode, command_id] + [str(part) for part in parts if part is not None])
-
         with self._lock:
+            command_id = self._command_id()
+            frame = "|".join([opcode, command_id] + [str(part) for part in parts if part is not None])
             self._flush_input()
             self.ser.write(f"{frame}\n".encode())
             self.ser.flush()
 
-            deadline = time.time() + timeout
+            deadline = time.monotonic() + timeout
             saw_ack = False
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 line = self._readline(0.15)
                 if not line:
                     continue
@@ -272,11 +286,12 @@ class SerialManager:
                 S.esp_ok = False
             return False
         try:
-            self.ser = serial.Serial(port, cfg.esp_baud, timeout=1)
+            self.ser = serial.Serial(port, cfg.esp_baud, timeout=SERIAL_POLL_TIMEOUT)
+            self._rx.clear()
             time.sleep(2)
             firmware_ready = False
-            deadline = time.time() + 3.0
-            while time.time() < deadline and not firmware_ready:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not firmware_ready:
                 line = self._readline(0.2)
                 if line:
                     log(f"ESP32: {line}")
@@ -911,6 +926,18 @@ def clamp_norm(value: Any) -> int:
         return 0
 
 
+# One long-lived pool for Gemini calls. The old code made a pool per call inside a
+# `with` block, whose exit waits for the worker, so a hung request blocked the robot
+# far past gemini_timeout. A shared pool lets the caller give up on time.
+GEMINI_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="gemini")
+
+GEMINI_GEN_CONFIG = types.GenerateContentConfig(
+    temperature=0.3,
+    thinking_config=types.ThinkingConfig(thinking_budget=0),
+    response_mime_type="application/json",
+)
+
+
 class GeminiController:
     def __init__(self) -> None:
         self.client: Optional[genai.Client] = None
@@ -921,7 +948,15 @@ class GeminiController:
             log("No GOOGLE_API_KEY in .env", "WARN")
             return False
         try:
-            self.client = genai.Client(api_key=GOOGLE_API_KEY)
+            try:
+                # HTTP-level timeout (ms) so abandoned requests also free their worker thread.
+                http_timeout_ms = int((cfg.gemini_timeout + 5.0) * 1000)
+                self.client = genai.Client(
+                    api_key=GOOGLE_API_KEY,
+                    http_options=types.HttpOptions(timeout=http_timeout_ms),
+                )
+            except (AttributeError, TypeError):
+                self.client = genai.Client(api_key=GOOGLE_API_KEY)
             test = self.client.models.generate_content(model=self.model, contents="ping")
             with S.lock:
                 S.gemini_ok = True
@@ -942,11 +977,7 @@ class GeminiController:
                 types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
                 prompt,
             ],
-            config=types.GenerateContentConfig(
-                temperature=0.3,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-                response_mime_type="application/json",
-            ),
+            config=GEMINI_GEN_CONFIG,
         )
         return (response.text or "").strip()
 
@@ -954,9 +985,12 @@ class GeminiController:
         """Run _call in a thread with a hard timeout (cfg.gemini_timeout seconds).
         If the network is slow or the API hangs, raises TimeoutError so the
         caller can skip this scan and continue without blocking the rover."""
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            future = ex.submit(self._call, image_bytes, prompt)
+        future = GEMINI_POOL.submit(self._call, image_bytes, prompt)
+        try:
             return future.result(timeout=cfg.gemini_timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
 
     def _norm_to_cm(self, x_norm: float, y_norm: float) -> Tuple[float, float]:
         x_cm = 5 + (x_norm / 1000.0) * 25
@@ -1054,12 +1088,21 @@ gemini = GeminiController()
 
 
 class PiCamera:
+    """Owns the Pi camera. A single background thread captures continuously, so the
+    web preview, detection and pick logic never block each other on capture_array()."""
+
     def __init__(self) -> None:
         self.cam: Optional[Picamera2] = None
         self.ok = False
         self._pixel_format = PICAMERA_OUTPUT_FORMAT
         self._color_order = CAMERA_COLOR_ORDER
         self._swap_red_blue = CAMERA_SWAP_RED_BLUE
+        self._cond = threading.Condition()
+        self._frame: Optional[np.ndarray] = None
+        self._frame_seq = 0
+        self._frame_time = 0.0
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
 
     def start(self) -> bool:
         try:
@@ -1080,6 +1123,9 @@ class PiCamera:
                     )
                 except Exception:
                     pass
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._capture_loop, name="camera", daemon=True)
+            self._thread.start()
             self.ok = True
             log(
                 f"Camera ready ({self._pixel_format}, order {self._color_order}, swap_rb={self._swap_red_blue})",
@@ -1094,10 +1140,7 @@ class PiCamera:
         self._swap_red_blue = not self._swap_red_blue
         log(f"Camera red/blue swap: {'ON' if self._swap_red_blue else 'OFF'}", "INFO")
 
-    def capture_frame(self) -> Optional[np.ndarray]:
-        if self.cam is None:
-            return None
-        frame = self.cam.capture_array()
+    def _convert(self, frame: np.ndarray) -> np.ndarray:
         if frame.ndim != 3:
             return frame
         if frame.shape[2] == 4:
@@ -1111,6 +1154,40 @@ class PiCamera:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         return frame
 
+    def _capture_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                frame = self._convert(self.cam.capture_array())
+            except Exception as exc:
+                log(f"Camera capture failed: {exc}", "WARN")
+                time.sleep(0.2)
+                continue
+            with self._cond:
+                self._frame = frame
+                self._frame_seq += 1
+                self._frame_time = time.monotonic()
+                self._cond.notify_all()
+
+    def latest(self) -> Tuple[Optional[np.ndarray], int]:
+        """Most recent frame without waiting (frames are never modified in place)."""
+        with self._cond:
+            return self._frame, self._frame_seq
+
+    def wait_newer(self, seq: int, timeout: float = 1.0) -> Tuple[Optional[np.ndarray], int]:
+        """Block until a frame newer than `seq` exists (or timeout)."""
+        with self._cond:
+            self._cond.wait_for(lambda: self._frame_seq > seq or self._stop.is_set(), timeout)
+            return self._frame, self._frame_seq
+
+    def capture_frame(self) -> Optional[np.ndarray]:
+        """A frame captured after this call, so it shows the scene after any motion that just finished."""
+        if self.cam is None or not self.ok:
+            return None
+        requested = time.monotonic()
+        with self._cond:
+            self._cond.wait_for(lambda: self._frame_time > requested or self._stop.is_set(), 1.0)
+            return self._frame
+
     def frame_to_jpeg(self, frame: np.ndarray) -> bytes:
         ok, buffer = cv2.imencode(
             ".jpg",
@@ -1122,6 +1199,11 @@ class PiCamera:
         return buffer.tobytes()
 
     def stop(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
         if self.cam is not None:
             self.cam.stop()
 
@@ -1147,8 +1229,16 @@ def best_pickable_detection() -> Optional[Dict[str, Any]]:
 def trigger_detect(frame: np.ndarray) -> None:
     if not S.gemini_ok or arm.busy:
         return
+    with S.lock:
+        picks_before = S.picks_try
     try:
         detections, scene_desc = gemini.detect(camera.frame_to_jpeg(frame))
+        with S.lock:
+            stale = S.arm_busy or S.picks_try != picks_before
+        if stale:
+            # A pick started while Gemini was thinking: these coordinates are from before it.
+            log("Discarding detection captured before the last pick", "INFO")
+            return
         update_detection_state(detections, scene_desc)
         if detections:
             ripe_count = sum(1 for item in detections if item["is_ripe"])
@@ -1159,6 +1249,34 @@ def trigger_detect(frame: np.ndarray) -> None:
         log(f"Gemini timeout after {cfg.gemini_timeout:.0f}s (bad network) — skipping scan", "WARN")
     except Exception as exc:
         log(f"Detection failed: {exc}", "ERROR")
+
+
+_detect_inflight = threading.Lock()
+
+
+def request_detect_async(frame: Optional[np.ndarray] = None) -> bool:
+    """Run one Gemini detection in the background (at most one at a time), so the
+    control loop and the video preview keep running during the network round-trip."""
+    if not _detect_inflight.acquire(blocking=False):
+        return False
+
+    def worker() -> None:
+        try:
+            target = frame if frame is not None else camera.capture_frame()
+            if target is not None:
+                trigger_detect(target)
+        finally:
+            _detect_inflight.release()
+
+    threading.Thread(target=worker, name="detect", daemon=True).start()
+    return True
+
+
+MODE_COLORS = {
+    "manual": (150, 150, 150),
+    "semi-auto": (0, 165, 255),
+    "autonomous": (0, 255, 0),
+}
 
 
 def draw_overlay(frame: np.ndarray, detections: List[Dict[str, Any]]) -> np.ndarray:
@@ -1200,13 +1318,10 @@ def draw_overlay(frame: np.ndarray, detections: List[Dict[str, Any]]) -> np.ndar
 
     cv2.rectangle(out, (0, 0), (width, 32), (20, 20, 20), -1)
     with S.lock:
-        status = f"{S.mode.upper()} | Ripe:{S.ripe_count} | Picks:{S.picks_ok}/{S.picks_try}"
+        mode = S.mode
+        status = f"{mode.upper()} | Ripe:{S.ripe_count} | Picks:{S.picks_ok}/{S.picks_try}"
         esp_ok = S.esp_ok
-    mode_color = {
-        "manual": (150, 150, 150),
-        "semi-auto": (0, 165, 255),
-        "autonomous": (0, 255, 0),
-    }.get(S.mode, (255, 255, 255))
+    mode_color = MODE_COLORS.get(mode, (255, 255, 255))
     cv2.putText(out, status, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, mode_color, 2)
     cv2.circle(out, (width - 20, 16), 6, (0, 255, 0) if esp_ok else (0, 0, 255), -1)
 
@@ -1224,14 +1339,10 @@ def control_loop() -> None:
             time.sleep(0.1)
             continue
 
-        frame = camera.capture_frame()
-        if frame is None:
-            time.sleep(0.1)
-            continue
+        now = time.monotonic()
 
-        now = time.time()
-
-        # Semi-auto and manual use the timer-based detection as before.
+        # Semi-auto and manual use the timer-based detection as before, but in the
+        # background so the loop (and the preview) are not frozen during the Gemini call.
         # Autonomous mode manages its own scan cadence via the step-scan cycle below.
         with S.lock:
             should_detect = (
@@ -1241,13 +1352,9 @@ def control_loop() -> None:
                 and S.mode not in ("autonomous", "agent")
                 and (now - last_detect) >= cfg.detect_interval
             )
-            detections = list(S.detections)
 
-        if should_detect:
+        if should_detect and request_detect_async(camera.latest()[0]):
             last_detect = now
-            trigger_detect(frame)
-            with S.lock:
-                detections = list(S.detections)
 
         if S.mode == "autonomous" and S.running and not arm.busy:
             det = best_pickable_detection()
@@ -1260,12 +1367,12 @@ def control_loop() -> None:
                 x_cm, y_cm = det["robot_coords"]
                 arm.pick(x_cm, y_cm, det["diameter_cm"])
                 # After pick, reset so the next step starts fresh.
-                last_detect = time.time()
-                scan_step_start = time.time()
+                last_detect = time.monotonic()
+                scan_step_start = time.monotonic()
                 time.sleep(cfg.auto_resume_delay)
                 if S.running and S.mode == "autonomous":
                     rover.forward(cfg.auto_rover_speed)
-                    scan_step_start = time.time()
+                    scan_step_start = time.monotonic()
 
             elif S.rover_moving:
                 # Mid-step — check if the step duration has elapsed.
@@ -1278,16 +1385,14 @@ def control_loop() -> None:
                     fresh = camera.capture_frame()
                     if fresh is not None:
                         trigger_detect(fresh)
-                        with S.lock:
-                            detections = list(S.detections)
-                    last_detect = time.time()
+                    last_detect = time.monotonic()
                     # Don't restart rover here — next iteration checks detections and
                     # either picks (if det found) or kicks off the next step (else branch).
 
             else:
                 # Rover is stopped and no in-range fruit — start the next step.
                 rover.forward(cfg.auto_rover_speed)
-                scan_step_start = time.time()
+                scan_step_start = time.monotonic()
 
         elif S.mode == "agent" and S.running and not arm.busy:
             rover.stop()
@@ -1332,15 +1437,66 @@ def control_loop() -> None:
                 x_cm, y_cm = det["robot_coords"]
                 arm.pick(x_cm, y_cm, det["diameter_cm"])
 
-        display = draw_overlay(frame, detections)
+        time.sleep(0.03)
+
+
+
+class PreviewStream:
+    """Latest annotated JPEG for the web UI. Viewers wait for a new frame instead of
+    re-sending the same one every 33 ms, and with nobody watching it encodes ~1 fps."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._jpeg: Optional[bytes] = None
+        self._seq = 0
+        self.viewers = 0
+
+    def publish(self, jpeg: bytes) -> None:
+        with self._cond:
+            self._jpeg = jpeg
+            self._seq += 1
+            self._cond.notify_all()
+        with S.lock:
+            S.last_jpeg = jpeg
+
+    def wait_newer(self, seq: int, timeout: float = 2.0) -> Tuple[Optional[bytes], int]:
+        with self._cond:
+            self._cond.wait_for(lambda: self._seq > seq, timeout)
+            return self._jpeg, self._seq
+
+    def add_viewer(self) -> None:
+        with self._cond:
+            self.viewers += 1
+
+    def remove_viewer(self) -> None:
+        with self._cond:
+            self.viewers = max(0, self.viewers - 1)
+
+
+preview = PreviewStream()
+
+
+def preview_loop() -> None:
+    seq = 0
+    last_encode = 0.0
+    while True:
+        frame, new_seq = camera.wait_newer(seq, timeout=1.0)
+        if frame is None or new_seq == seq:
+            time.sleep(0.05)
+            continue
+        seq = new_seq
+        now = time.monotonic()
+        interval = 1.0 / max(1.0, cfg.preview_fps) if preview.viewers else 1.0
+        if now - last_encode < interval:
+            continue
+        last_encode = now
+        with S.lock:
+            detections = S.detections  # replaced, never mutated, so no copy needed
         try:
-            encoded = camera.frame_to_jpeg(display)
-            with S.lock:
-                S.last_jpeg = encoded
+            preview.publish(camera.frame_to_jpeg(draw_overlay(frame, detections)))
         except Exception as exc:
             log(f"Preview encode failed: {exc}", "WARN")
-
-        time.sleep(0.03)
+            time.sleep(0.2)
 
 
 app = Flask(__name__)
@@ -1351,7 +1507,7 @@ HTML = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>AgroPick</title>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 :root{
@@ -1425,7 +1581,7 @@ input[type=range]::-webkit-slider-thumb{
 }
 .log-line{border-bottom:1px solid var(--border);padding:2px 0}
 </style>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 </head>
 <body>
 <div class="header">
@@ -1591,10 +1747,20 @@ function poll(){
     btn.className='btn '+(running?'btn-stop':'btn-go');
   }).catch(()=>{});
 }
+let logSeq=-1;
 function pollLogs(){
-  api('logs').then(d=>{
+  api('logs?since='+logSeq).then(d=>{
+    if(!d.logs||d.seq===logSeq)return;
+    logSeq=d.seq;
     const box=document.getElementById('logBox');
-    box.innerHTML=d.logs.map(line=>'<div class="log-line">'+line+'</div>').join('');
+    const frag=document.createDocumentFragment();
+    d.logs.forEach(line=>{
+      const el=document.createElement('div');
+      el.className='log-line';
+      el.textContent=line;
+      frag.appendChild(el);
+    });
+    box.replaceChildren(frag);
     box.scrollTop=box.scrollHeight;
   }).catch(()=>{});
 }
@@ -1615,19 +1781,29 @@ setInterval(pollLogs,1200);
 
 
 @app.route("/")
-def index() -> str:
-    return render_template_string(HTML)
+def index() -> Response:
+    # Static page: serve as-is instead of re-compiling it as a Jinja template per request.
+    return Response(HTML, mimetype="text/html")
 
 
 @app.route("/video_feed")
 def video_feed() -> Response:
     def gen() -> Any:
-        while True:
-            with S.lock:
-                frame = S.last_jpeg
-            if frame:
-                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
-            time.sleep(0.033)
+        preview.add_viewer()
+        try:
+            seq = 0
+            while True:
+                frame, seq = preview.wait_newer(seq)
+                if frame:
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + str(len(frame)).encode()
+                        + b"\r\n\r\n"
+                        + frame
+                        + b"\r\n"
+                    )
+        finally:
+            preview.remove_viewer()
 
     return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
@@ -1656,8 +1832,12 @@ def api_status() -> Response:
 
 @app.route("/api/logs")
 def api_logs() -> Response:
+    since = request.args.get("since", type=int)
     with S.lock:
-        return jsonify({"logs": S.logs[-60:]})
+        seq = S.log_seq
+        if since == seq:
+            return jsonify({"seq": seq, "logs": None})  # nothing new: skip the payload
+        return jsonify({"seq": seq, "logs": list(S.logs)[-60:]})
 
 
 @app.route("/api/mode", methods=["POST"])
@@ -1725,13 +1905,7 @@ def api_scan() -> Response:
     if not camera.ok or not S.gemini_ok or arm.busy:
         return jsonify({"ok": False})
 
-    def worker() -> None:
-        frame = camera.capture_frame()
-        if frame is not None:
-            trigger_detect(frame)
-
-    threading.Thread(target=worker, daemon=True).start()
-    return jsonify({"ok": True})
+    return jsonify({"ok": request_detect_async()})
 
 
 @app.route("/api/camera/color")
@@ -1809,7 +1983,8 @@ def main() -> None:
         arm.home()
     else:
         log("ESP32 not connected - running in mock mode", "WARN")
-    threading.Thread(target=control_loop, daemon=True).start()
+    threading.Thread(target=preview_loop, name="preview", daemon=True).start()
+    threading.Thread(target=control_loop, name="control", daemon=True).start()
     log(f"Ready - http://0.0.0.0:{cfg.port}", "SUCCESS")
     app.run(host="0.0.0.0", port=cfg.port, threaded=True, debug=False)
 
