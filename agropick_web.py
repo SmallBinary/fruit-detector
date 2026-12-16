@@ -124,7 +124,7 @@ class Config:
 
 cfg = Config.load()
 
-MODEL_NAME = "gemini-robotics-er-1.5-preview"
+MODEL_NAME = "gemini-robotics-er-1.6-preview"
 PICAMERA_OUTPUT_FORMAT = os.getenv("PICAMERA_OUTPUT_FORMAT", "RGB888")
 CAMERA_COLOR_ORDER = os.getenv("CAMERA_COLOR_ORDER", "BGR").upper()
 CAMERA_SWAP_RED_BLUE = os.getenv("CAMERA_SWAP_RED_BLUE", "false").lower() == "true"
